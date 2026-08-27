@@ -1,0 +1,7 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body { @apply bg-canvas text-gray-900 antialiased; }
+[contenteditable]:empty:before { content: attr(data-placeholder); @apply text-gray-400; }
+[contenteditable] { outline: none; }

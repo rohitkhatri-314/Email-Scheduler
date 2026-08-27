@@ -1,0 +1,1873 @@
+# ReachInbox Email Scheduler — Full Implementation
+
+Below is a complete, production‑style monorepo: **Express + BullMQ + Postgres + Ethereal** backend and a **Vite + React + TS + Tailwind** frontend matching the Figma screens.
+
+##  Repository Layout
+
+```
+reachinbox/
+├── docker-compose.yml
+├── README.md
+├── backend/
+│   ├── package.json
+│   ├── tsconfig.json
+│   ├── .env.example
+│   └── src/
+│       ├── index.ts               # bootstrap, reconciliation sweep, graceful shutdown
+│       ├── config.ts              # all tunables from env
+│       ├── db/
+│       │   ├── pool.ts            # pg pool + query helper
+│       │   ├── schema.ts          # idempotent migrations run at boot
+│       │   └── repo.ts            # all SQL (claims, reschedule, lists, stats)
+│       ├── queue/
+│       │   ├── connection.ts      # ioredis (BullMQ-safe options)
+│       │   ├── queue.ts           # Queue w/ global limiter (min delay between sends)
+│       │   └── worker.ts          # processor, rate-limit handling, retry/failure policy
+│       ├── services/
+│       │   ├── rateLimiter.ts     # Redis Lua hourly counters (sender + campaign)
+│       │   └── emailService.ts    # Ethereal SMTP transports (multi-sender)
+│       ├── middleware/auth.ts
+│       └── routes/
+│           ├── auth.ts            # real Google OAuth + optional password login
+│           ├── senders.ts
+│           ├── campaigns.ts       # schedule API (idempotent)
+│           └── emails.ts          # list/stats for dashboard
+└── frontend/
+    ├── package.json  tsconfig.json  vite.config.ts  tailwind.config.js  postcss.config.js
+    ├── index.html
+    └── src/
+        ├── main.tsx  App.tsx  index.css
+        ├── lib/ (api.ts, types.ts, format.ts, csv.ts)
+        ├── context/ (AuthContext.tsx, ToastContext.tsx)
+        ├── components/ (ui/*, layout/*, emails/EmailTable.tsx, compose/RichTextEditor.tsx)
+        └── pages/ (LoginPage.tsx, DashboardPage.tsx, ComposePage.tsx)
+```
+
+---
+
+##  docker-compose.yml
+
+```yaml
+services:
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    volumes: [redis_data:/data]
+    command: ["redis-server", "--appendonly", "yes"]   # persist jobs across redis restarts
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: reachinbox
+    ports: ["5432:5432"]
+    volumes: [pg_data:/var/lib/postgresql/data]
+volumes:
+  redis_data:
+  pg_data:
+```
+
+---
+
+## ⚙️ Backend
+
+### backend/package.json
+
+```json
+{
+  "name": "reachinbox-backend",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "bullmq": "^5.12.10",
+    "cookie-parser": "^1.4.6",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "ioredis": "^5.4.1",
+    "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^6.9.14",
+    "pg": "^8.12.0"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cookie-parser": "^1.4.7",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/jsonwebtoken": "^9.0.6",
+    "@types/node": "^20.14.10",
+    "@types/nodemailer": "^6.4.15",
+    "@types/pg": "^8.11.6",
+    "tsx": "^4.16.2",
+    "typescript": "^5.5.3"
+  }
+}
+```
+
+### backend/tsconfig.json
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "lib": ["ES2022"],
+    "outDir": "dist",
+    "rootDir": "src",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["src"]
+}
+```
+
+### backend/.env.example
+
+```bash
+PORT=4000
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/reachinbox
+REDIS_URL=redis://localhost:6379
+
+# Auth
+JWT_SECRET=change-me
+FRONTEND_URL=http://localhost:5173
+BACKEND_PUBLIC_URL=http://localhost:4000
+GOOGLE_CLIENT_ID=xxx.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=xxx
+ALLOW_PASSWORD_LOGIN=true        # optional email/password fallback (Figma form)
+DEMO_PASSWORD=demo1234
+
+# Scheduler tunables (all configurable, nothing hardcoded)
+WORKER_CONCURRENCY=5             # parallel jobs per worker instance
+MIN_SEND_DELAY_MS=2000           # min 2 seconds between individual sends (global, Redis-coordinated)
+MAX_EMAILS_PER_HOUR_PER_SENDER=200
+DEFAULT_CAMPAIGN_HOURLY_LIMIT=100
+MAX_ATTEMPTS=5
+DEFAULT_SENDERS=2                # how many Ethereal accounts to provision at first boot
+```
+
+### src/config.ts
+
+```ts
+import dotenv from 'dotenv';
+dotenv.config();
+
+const num = (v: string | undefined, d: number): number => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : d;
+};
+
+export const config = {
+  port: num(process.env.PORT, 4000),
+  databaseUrl: process.env.DATABASE_URL || 'postgres://postgres:postgres@localhost:5432/reachinbox',
+  redisUrl: process.env.REDIS_URL || 'redis://localhost:6379',
+
+  jwtSecret: process.env.JWT_SECRET || 'dev-secret-change-me',
+  frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
+  backendPublicUrl: process.env.BACKEND_PUBLIC_URL || 'http://localhost:4000',
+  googleClientId: process.env.GOOGLE_CLIENT_ID || '',
+  googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
+  allowPasswordLogin: process.env.ALLOW_PASSWORD_LOGIN === 'true',
+  demoPassword: process.env.DEMO_PASSWORD || 'demo1234',
+  cookieName: 'ri_token',
+
+  workerConcurrency: num(process.env.WORKER_CONCURRENCY, 5),
+  minSendDelayMs: num(process.env.MIN_SEND_DELAY_MS, 2000),
+  maxEmailsPerHourPerSender: num(process.env.MAX_EMAILS_PER_HOUR_PER_SENDER, 200),
+  defaultCampaignHourlyLimit: num(process.env.DEFAULT_CAMPAIGN_HOURLY_LIMIT, 100),
+  maxAttempts: num(process.env.MAX_ATTEMPTS, 5),
+  defaultSenders: num(process.env.DEFAULT_SENDERS, 2),
+};
+```
+
+### src/db/pool.ts
+
+```ts
+import { Pool, QueryResultRow } from 'pg';
+import { config } from '../config';
+
+export const pool = new Pool({ connectionString: config.databaseUrl, max: 10 });
+
+export async function query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<T[]> {
+  const res = await pool.query<T>(text, params);
+  return res.rows;
+}
+
+export async function withTransaction<T>(fn: (q: <T2 extends QueryResultRow = any>(text: string, params?: any[]) => Promise<T2[]>) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(async (text, params) => (await client.query(text, params)).rows);
+    await client.query('COMMIT');
+    return result;
+  } catch (e) {
+    await client.query('ROLLBACK');
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+```
+
+### src/db/schema.ts
+
+```ts
+import { pool } from './pool';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (
+  id            BIGSERIAL PRIMARY KEY,
+  email         TEXT UNIQUE NOT NULL,
+  name          TEXT NOT NULL DEFAULT '',
+  avatar_url    TEXT,
+  password_hash TEXT,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS sender_accounts (
+  id           BIGSERIAL PRIMARY KEY,
+  label        TEXT NOT NULL,
+  from_address TEXT NOT NULL,
+  smtp_host    TEXT NOT NULL,
+  smtp_port    INT  NOT NULL,
+  smtp_secure  BOOLEAN NOT NULL DEFAULT true,
+  smtp_user    TEXT NOT NULL,
+  smtp_pass    TEXT NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS campaigns (
+  id              BIGSERIAL PRIMARY KEY,
+  user_id         BIGINT REFERENCES users(id),
+  sender_id       BIGINT REFERENCES sender_accounts(id),
+  subject         TEXT NOT NULL,
+  body_html       TEXT NOT NULL,
+  start_at        TIMESTAMPTZ NOT NULL,
+  delay_ms        INT NOT NULL DEFAULT 0,
+  hourly_limit    INT,                      -- NULL => env default
+  total           INT NOT NULL DEFAULT 0,
+  idempotency_key TEXT UNIQUE,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS emails (
+  id           BIGSERIAL PRIMARY KEY,
+  campaign_id  BIGINT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  recipient    TEXT NOT NULL,
+  seq          INT NOT NULL,                 -- position inside campaign (order + jitter)
+  status       TEXT NOT NULL DEFAULT 'scheduled',  -- scheduled|sending|sent|failed
+  scheduled_at TIMESTAMPTZ NOT NULL,
+  sent_at      TIMESTAMPTZ,
+  attempts     INT NOT NULL DEFAULT 0,
+  message_id   TEXT,
+  preview_url  TEXT,                         -- Ethereal web preview
+  error        TEXT,
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_emails_status_sched ON emails(status, scheduled_at);
+CREATE INDEX IF NOT EXISTS idx_emails_status_sent  ON emails(status, sent_at DESC);
+`;
+
+export async function migrate(): Promise<void> {
+  await pool.query(SCHEMA);
+}
+```
+
+### src/db/repo.ts
+
+```ts
+import { query, withTransaction } from './pool';
+
+export interface UserRow { id: string; email: string; name: string; avatar_url: string | null; password_hash: string | null; }
+export interface SenderRow { id: string; label: string; from_address: string; smtp_host: string; smtp_port: number; smtp_secure: boolean; smtp_user: string; smtp_pass: string; }
+export interface EmailFull {
+  id: string; recipient: string; seq: number; status: string; scheduled_at: Date;
+  campaign_id: string; subject: string; body_html: string; hourly_limit: number | null;
+  sender_id: string; label: string; from_address: string; smtp_host: string; smtp_port: number; smtp_secure: boolean; smtp_user: string; smtp_pass: string;
+}
+
+/* ---------- users ---------- */
+export const getUserById = async (id: string) => (await query<UserRow>('SELECT * FROM users WHERE id=$1', [id]))[0];
+export const getUserByEmail = async (email: string) => (await query<UserRow>('SELECT * FROM users WHERE email=$1', [email]))[0];
+
+export async function upsertGoogleUser(profile: { email: string; name: string; picture: string | null }): Promise<UserRow> {
+  const rows = await query<UserRow>(
+    `INSERT INTO users (email, name, avatar_url) VALUES ($1,$2,$3)
+     ON CONFLICT (email) DO UPDATE SET name=EXCLUDED.name, avatar_url=COALESCE(EXCLUDED.avatar_url, users.avatar_url)
+     RETURNING *`,
+    [profile.email, profile.name, profile.picture],
+  );
+  return rows[0];
+}
+
+/* ---------- senders ---------- */
+export const listSenders = () => query<SenderRow>('SELECT * FROM sender_accounts ORDER BY id');
+export const countSenders = async () => Number((await query(`SELECT count(*)::int AS n FROM sender_accounts`))[0].n);
+export async function insertSender(s: Omit<SenderRow, 'id' | 'created_at'>): Promise<void> {
+  await query(
+    `INSERT INTO sender_accounts (label, from_address, smtp_host, smtp_port, smtp_secure, smtp_user, smtp_pass)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [s.label, s.from_address, s.smtp_host, s.smtp_port, s.smtp_secure, s.smtp_user, s.smtp_pass],
+  );
+}
+
+/* ---------- campaigns / emails ---------- */
+export async function createCampaign(input: {
+  userId: string | null; senderId: string; subject: string; bodyHtml: string;
+  startAt: Date; delayMs: number; hourlyLimit: number | null; recipients: string[]; idempotencyKey: string | null;
+}): Promise<{ campaignId: string; emails: { id: string; scheduledAt: Date }[] }> {
+  return withTransaction(async (q) => {
+    const camp = await q(
+      `INSERT INTO campaigns (user_id, sender_id, subject, body_html, start_at, delay_ms, hourly_limit, total, idempotency_key)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+      [input.userId, input.senderId, input.subject, input.bodyHtml, input.startAt, input.delayMs, input.hourlyLimit, input.recipients.length, input.idempotencyKey],
+    );
+    const campaignId = camp[0].id as string;
+    const rows = await q(
+      `INSERT INTO emails (campaign_id, recipient, seq, scheduled_at)
+       SELECT $1, r.recipient, r.seq, $2::timestamptz + (r.seq * $3 || ' milliseconds')::interval
+       FROM unnest($4::text[], $5::int[]) AS r(recipient, seq)
+       RETURNING id, scheduled_at`,
+      [campaignId, input.startAt.toISOString(), input.delayMs, input.recipients, input.recipients.map((_, i) => i)],
+    );
+    return { campaignId, emails: rows.map((r: any) => ({ id: r.id as string, scheduledAt: new Date(r.scheduled_at) })) };
+  });
+}
+
+export const findCampaignByIdempotencyKey = async (key: string) =>
+  (await query(`SELECT id, total FROM campaigns WHERE idempotency_key=$1`, [key]))[0];
+
+/** Optimistic claim: guarantees a job is processed by exactly one worker. */
+export async function claimEmail(id: string): Promise<boolean> {
+  const rows = await query(
+    `UPDATE emails SET status='sending', updated_at=now() WHERE id=$1 AND status='scheduled' RETURNING id`,
+    [id],
+  );
+  return rows.length === 1;
+}
+
+export const markSent = (id: string, messageId: string, previewUrl: string | null) =>
+  query(`UPDATE emails SET status='sent', sent_at=now(), message_id=$2, preview_url=$3, error=NULL, updated_at=now()
+         WHERE id=$1 AND status='sending'`, [id, messageId, previewUrl]);
+
+export const markFailed = (id: string, error: string) =>
+  query(`UPDATE emails SET status='failed', error=$2, attempts=attempts+1, updated_at=now()
+         WHERE id=$1 AND status='sending'`, [id, error]);
+
+/** Non-final failure: release claim so the BullMQ retry can re-claim. */
+export const releaseClaim = (id: string, error: string, attempts: number) =>
+  query(`UPDATE emails SET status='scheduled', error=$3, attempts=$2, updated_at=now()
+         WHERE id=$1 AND status='sending'`, [id, attempts, error]);
+
+/** Rate-limited: push into next window, keep single source of truth in DB. */
+export const reschedule = (id: string, runAt: Date) =>
+  query(`UPDATE emails SET status='scheduled', scheduled_at=$2, updated_at=now()
+         WHERE id=$1 AND status='sending'`, [id, runAt]);
+
+export const getEmailFull = async (id: string) =>
+  (await query<EmailFull>(
+    `SELECT e.*, c.subject, c.body_html, c.hourly_limit,
+            s.id AS sender_id, s.label, s.from_address, s.smtp_host, s.smtp_port, s.smtp_secure, s.smtp_user, s.smtp_pass
+     FROM emails e
+     JOIN campaigns c ON c.id = e.campaign_id
+     JOIN sender_accounts s ON s.id = c.sender_id
+     WHERE e.id=$1`, [id],
+  ))[0];
+
+/* ---------- dashboard ---------- */
+export type View = 'scheduled' | 'sent';
+
+export async function listEmails(view: View, search: string): Promise<any[]> {
+  const filter = view === 'scheduled' ? `e.status IN ('scheduled','sending')` : `e.status IN ('sent','failed')`;
+  const order = view === 'scheduled' ? `e.scheduled_at ASC` : `COALESCE(e.sent_at, e.updated_at) DESC`;
+  const params: any[] = [];
+  let searchClause = '';
+  if (search.trim()) {
+    params.push(`%${search.trim()}%`);
+    searchClause = `AND (e.recipient ILIKE $1 OR c.subject ILIKE $1)`;
+  }
+  return query(
+    `SELECT e.id, e.recipient, e.status, e.scheduled_at, e.sent_at, e.preview_url, e.error,
+            c.subject, c.body_html
+     FROM emails e JOIN campaigns c ON c.id = e.campaign_id
+     WHERE ${filter} ${searchClause}
+     ORDER BY ${order}
+     LIMIT 200`,
+    params,
+  );
+}
+
+export async function getStats() {
+  const r = await query(
+    `SELECT count(*) FILTER (WHERE status IN ('scheduled','sending'))::int AS scheduled,
+            count(*) FILTER (WHERE status IN ('sent','failed'))::int       AS sent
+     FROM emails`,
+  );
+  return r[0] as { scheduled: number; sent: number };
+}
+
+/* ---------- restart reconciliation helpers ---------- */
+export const resetStuckSending = (olderThanMinutes: number) =>
+  query(`UPDATE emails SET status='scheduled', updated_at=now()
+         WHERE status='sending' AND updated_at < now() - ($1 || ' minutes')::interval`, [olderThanMinutes]);
+
+export const listScheduledForReconcile = () =>
+  query<{ id: string; scheduled_at: Date }>(`SELECT id, scheduled_at FROM emails WHERE status IN ('scheduled','sending')`);
+```
+
+### src/queue/connection.ts
+
+```ts
+import IORedis from 'ioredis';
+import { config } from '../config';
+
+/** BullMQ requires maxRetriesPerRequest: null */
+export const connection = new IORedis(config.redisUrl, {
+  maxRetriesPerRequest: null,
+  enableReadyCheck: false,
+});
+
+export const redis = new IORedis(config.redisUrl, { maxRetriesPerRequest: 3 });
+```
+
+### src/queue/queue.ts
+
+```ts
+import { Queue } from 'bullmq';
+import { connection } from './connection';
+import { config } from '../config';
+
+export const EMAIL_QUEUE = 'email-send';
+
+/**
+ * Global limiter: at most 1 job started per MIN_SEND_DELAY_MS across ALL worker
+ * instances (BullMQ coordinates this in Redis). This enforces the "minimum delay
+ * between individual email sends" provider-throttle rule.
+ */
+export const queue = new Queue(EMAIL_QUEUE, {
+  connection,
+  limiter: { max: 1, duration: config.minSendDelayMs },
+  defaultJobOptions: {
+    attempts: config.maxAttempts,
+    backoff: { type: 'exponential', delay: 5000 },
+    removeOnComplete: 1000,
+    removeOnFail: 5000,
+  },
+});
+
+export const jobIdFor = (emailId: string) => `email-${emailId}`;
+
+export async function addSendJob(emailId: string, runAt: Date): Promise<void> {
+  await queue.add('send', { emailId }, {
+    jobId: jobIdFor(emailId),           // deterministic => no duplicates on re-add
+    delay: Math.max(0, runAt.getTime() - Date.now()),
+  });
+}
+```
+
+### src/services/rateLimiter.ts
+
+```ts
+import { redis } from '../queue/connection';
+
+const HOUR_MS = 3_600_000;
+
+/**
+ * Atomic, Redis-backed hourly token counters, safe across any number of worker
+ * instances. Two windows are checked in ONE Lua script (atomic):
+ *   1) per-sender hard cap   (env MAX_EMAILS_PER_HOUR_PER_SENDER)
+ *   2) per-campaign cap      (UI "Hourly Limit", falls back to env default)
+ * If either is exhausted nothing is incremented and the caller must delay the
+ * job into the next clock-hour window.
+ */
+const ACQUIRE_SCRIPT = `
+local sKey, cKey = KEYS[1], KEYS[2]
+local sLim, cLim, ttl = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local s = tonumber(redis.call('GET', sKey) or '0')
+local c = tonumber(redis.call('GET', cKey) or '0')
+if s >= sLim or c >= cLim then return 0 end
+redis.call('INCR', sKey)
+redis.call('INCR', cKey)
+if s == 0 then redis.call('EXPIRE', sKey, ttl) end
+if c == 0 then redis.call('EXPIRE', cKey, ttl) end
+return 1
+`;
+
+export const windowIndex = (now = Date.now()) => Math.floor(now / HOUR_MS);
+export const nextWindowStartMs = (now = Date.now()) => (windowIndex(now) + 1) * HOUR_MS;
+
+export async function tryAcquireHourlySlot(
+  senderId: string,
+  campaignId: string,
+  senderLimit: number,
+  campaignLimit: number,
+): Promise<boolean> {
+  const w = windowIndex();
+  const ok = await redis.eval(
+    ACQUIRE_SCRIPT, 2,
+    `rl:h:sender:${senderId}:${w}`,
+    `rl:h:campaign:${campaignId}:${w}`,
+    senderLimit, campaignLimit, 7200,
+  );
+  return Number(ok) === 1;
+}
+```
+
+### src/services/emailService.ts
+
+```ts
+import nodemailer, { Transporter } from 'nodemailer';
+import type { EmailFull } from '../db/repo';
+
+const transports = new Map<string, Transporter>();
+
+function transportFor(email: EmailFull): Transporter {
+  let t = transports.get(email.sender_id);
+  if (!t) {
+    t = nodemailer.createTransport({
+      host: email.smtp_host,
+      port: email.smtp_port,
+      secure: email.smtp_secure,
+      auth: { user: email.smtp_user, pass: email.smtp_pass },
+    });
+    transports.set(email.sender_id, t);
+  }
+  return t;
+}
+
+export async function sendEmail(email: EmailFull): Promise<{ messageId: string; previewUrl: string | null }> {
+  const info = await transportFor(email).sendMail({
+    from: `"${email.label}" <${email.from_address}>`,
+    to: email.recipient,
+    subject: email.subject,
+    html: email.body_html,
+  });
+  const preview = nodemailer.getTestMessageUrl(info);
+  return { messageId: info.messageId || '', previewUrl: typeof preview === 'string' ? preview : null };
+}
+
+/** Provision Ethereal accounts (multiple senders). Persisted in DB so restarts reuse them. */
+export async function createEtherealAccount(label: string) {
+  const account = await nodemailer.createTestAccount();
+  return {
+    label,
+    from_address: account.user,
+    smtp_host: account.smtp.host,
+    smtp_port: account.smtp.port,
+    smtp_secure: account.smtp.secure,
+    smtp_user: account.user,
+    smtp_pass: account.pass,
+  };
+}
+```
+
+### src/queue/worker.ts
+
+```ts
+import { Worker, Job, DelayedError } from 'bullmq';
+import { connection } from './connection';
+import { EMAIL_QUEUE } from './queue';
+import { config } from '../config';
+import * as repo from '../db/repo';
+import * as rateLimiter from '../services/rateLimiter';
+import { sendEmail } from '../services/emailService';
+
+async function processor(job: Job<{ emailId: string }>, token?: string): Promise<void> {
+  const { emailId } = job.data;
+
+  const email = await repo.getEmailFull(emailId);
+  if (!email) return;                                   // row deleted
+  if (email.status === 'sent' || email.status === 'failed') return; // idempotency guard
+
+  // Optimistic claim — only ONE worker can flip scheduled -> sending.
+  const claimed = await repo.claimEmail(emailId);
+  if (!claimed) return;
+
+  // ---- Hourly rate limit (Redis-backed, multi-instance safe) ----
+  const ok = await rateLimiter.tryAcquireHourlySlot(
+    email.sender_id,
+    email.campaign_id,
+    config.maxEmailsPerHourPerSender,
+    email.hourly_limit ?? config.defaultCampaignHourlyLimit,
+  );
+
+  if (!ok) {
+    // Do NOT fail/drop: push into the next hour window, preserving order via seq jitter.
+    const runAt = rateLimiter.nextWindowStartMs() + (email.seq % 1800) * config.minSendDelayMs;
+    await repo.reschedule(emailId, new Date(runAt));
+    if (token) {
+      await job.moveToDelayed(runAt, token);
+      throw new DelayedError();                          // job sleeps until window opens
+    }
+    return;
+  }
+
+  // ---- Send via Ethereal ----
+  const result = await sendEmail(email);                 // throws => BullMQ retry/backoff
+  await repo.markSent(emailId, result.messageId, result.previewUrl);
+}
+
+export function startWorker(): Worker {
+  const worker = new Worker(EMAIL_QUEUE, processor, {
+    connection,
+    concurrency: config.workerConcurrency,
+  });
+
+  worker.on('failed', async (job, err) => {
+    if (!job || !job.data?.emailId) return;
+    const emailId = (job.data as { emailId: string }).emailId;
+    const final = job.attemptsMade >= (job.opts.attempts ?? 1);
+    if (final) await repo.markFailed(emailId, err.message);
+    else await repo.releaseClaim(emailId, err.message, job.attemptsMade);
+  });
+
+  worker.on('error', (err) => console.error('[worker] redis error', err));
+  return worker;
+}
+```
+
+### src/middleware/auth.ts
+
+```ts
+import { Request, Response, NextFunction } from 'express';
+import jwt from 'jsonwebtoken';
+import cookieParser from 'cookie-parser';
+import { config } from '../config';
+import * as repo from '../db/repo';
+
+export interface AuthRequest extends Request { user?: repo.UserRow; }
+
+export const cookie = cookieParser();
+
+export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
+  try {
+    const token = req.cookies?.[config.cookieName];
+    if (!token) return res.status(401).json({ error: 'unauthenticated' });
+    const payload = jwt.verify(token, config.jwtSecret) as { sub: string };
+    const user = await repo.getUserById(payload.sub);
+    if (!user) return res.status(401).json({ error: 'unauthenticated' });
+    req.user = user;
+    next();
+  } catch {
+    res.status(401).json({ error: 'unauthenticated' });
+  }
+}
+
+export function issueSession(res: Response, userId: string): void {
+  const token = jwt.sign({ sub: userId }, config.jwtSecret, { expiresIn: '7d' });
+  res.cookie(config.cookieName, token, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: 7 * 86400_000 });
+}
+```
+
+### src/routes/auth.ts
+
+```ts
+import { Router } from 'express';
+import bcrypt from 'bcryptjs';
+import { config } from '../config';
+import * as repo from '../db/repo';
+import { requireAuth, issueSession, AuthRequest } from '../middleware/auth';
+
+export const authRouter = Router();
+
+const redirectUri = () => `${config.backendPublicUrl}/api/auth/google/callback`;
+
+authRouter.get('/google', (_req, res) => {
+  if (!config.googleClientId) return res.status(501).json({ error: 'Google OAuth not configured' });
+  const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  url.searchParams.set('client_id', config.googleClientId);
+  url.searchParams.set('redirect_uri', redirectUri());
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('scope', 'openid email profile');
+  url.searchParams.set('prompt', 'select_account');
+  res.redirect(url.toString());
+});
+
+authRouter.get('/google/callback', async (req, res, next) => {
+  try {
+    const code = req.query.code as string;
+    if (!code) return res.status(400).json({ error: 'missing code' });
+
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code, redirect_uri: redirectUri(), grant_type: 'authorization_code',
+        client_id: config.googleClientId, client_secret: config.googleClientSecret,
+      }),
+    });
+    if (!tokenRes.ok) throw new Error(`token exchange failed (${tokenRes.status})`);
+    const tokens = (await tokenRes.json()) as { access_token: string };
+
+    const profileRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+      headers: { Authorization: `Bearer ${tokens.access_token}` },
+    });
+    if (!profileRes.ok) throw new Error('userinfo failed');
+    const profile = (await profileRes.json()) as { email: string; name?: string; picture?: string };
+
+    const user = await repo.upsertGoogleUser({ email: profile.email, name: profile.name || profile.email, picture: profile.picture || null });
+    issueSession(res, user.id);
+    res.redirect(config.frontendUrl);
+  } catch (e) { next(e); }
+});
+
+/** Optional email/password fallback (the Figma form). Disable in prod via env. */
+authRouter.post('/login', async (req, res, next) => {
+  try {
+    if (!config.allowPasswordLogin) return res.status(403).json({ error: 'password login disabled' });
+    const { email, password } = req.body || {};
+    const user = email ? await repo.getUserByEmail(String(email).toLowerCase()) : undefined;
+    if (!user?.password_hash || !bcrypt.compareSync(String(password || ''), user.password_hash))
+      return res.status(401).json({ error: 'invalid credentials' });
+    issueSession(res, user.id);
+    res.json({ user: publicUser(user) });
+  } catch (e) { next(e); }
+});
+
+authRouter.get('/me', requireAuth, (req: AuthRequest, res) => res.json({ user: publicUser(req.user!) }));
+
+authRouter.post('/logout', (_req, res) => {
+  res.clearCookie(config.cookieName, { path: '/' });
+  res.json({ ok: true });
+});
+
+export const publicUser = (u: repo.UserRow) => ({ id: u.id, name: u.name, email: u.email, avatarUrl: u.avatar_url });
+```
+
+### src/routes/senders.ts
+
+```ts
+import { Router } from 'express';
+import * as repo from '../db/repo';
+
+export const sendersRouter = Router();
+
+sendersRouter.get('/', async (_req, res, next) => {
+  try {
+    const senders = await repo.listSenders();
+    res.json({ senders: senders.map((s) => ({ id: s.id, label: s.label, fromAddress: s.from_address })) });
+  } catch (e) { next(e); }
+});
+```
+
+### src/routes/campaigns.ts
+
+```ts
+import { Router } from 'express';
+import { config } from '../config';
+import * as repo from '../db/repo';
+import { addSendJob } from '../queue/queue';
+import { AuthRequest } from '../middleware/auth';
+
+export const campaignsRouter = Router();
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+campaignsRouter.post('/', async (req: AuthRequest, res, next) => {
+  try {
+    const { senderId, recipients, subject, bodyHtml, startAt, delaySeconds, hourlyLimit } = req.body || {};
+
+    if (!senderId) return res.status(400).json({ error: 'senderId is required' });
+    if (!subject || !String(subject).trim()) return res.status(400).json({ error: 'subject is required' });
+    const list: string[] = Array.from(new Set((Array.isArray(recipients) ? recipients : []).map((r: any) => String(r).trim().toLowerCase()).filter((r: string) => EMAIL_RE.test(r))));
+    if (list.length === 0) return res.status(400).json({ error: 'at least one valid recipient email is required' });
+    if (list.length > 5000) return res.status(400).json({ error: 'max 5000 recipients per campaign' });
+
+    const idempotencyKey = (req.headers['idempotency-key'] as string) || null;
+    if (idempotencyKey) {
+      const existing = await repo.findCampaignByIdempotencyKey(idempotencyKey);
+      if (existing) return res.status(200).json({ campaignId: existing.id, total: existing.total, deduplicated: true });
+    }
+
+    const start = startAt && !Number.isNaN(new Date(startAt).getTime()) ? new Date(startAt) : new Date();
+    const delayMs = Math.max(0, Number(delaySeconds) || 0) * 1000;
+    const limit = hourlyLimit != null && Number(hourlyLimit) > 0 ? Math.floor(Number(hourlyLimit)) : null;
+
+    const { campaignId, emails } = await repo.createCampaign({
+      userId: req.user?.id ?? null,
+      senderId: String(senderId),
+      subject: String(subject),
+      bodyHtml: String(bodyHtml || '<p></p>'),
+      startAt: start,
+      delayMs,
+      hourlyLimit: limit,
+      recipients: list,
+      idempotencyKey,
+    });
+
+    // Enqueue BullMQ delayed jobs AFTER commit. Deterministic jobIds => re-running
+    // this code (crash/restart) can never duplicate a job.
+    for (const e of emails) await addSendJob(e.id, e.scheduledAt);
+
+    res.status(201).json({ campaignId, total: emails.length, firstRunAt: emails[0]?.scheduledAt });
+  } catch (e: any) {
+    if (e?.code === '23505' && e?.constraint?.includes('idempotency')) {
+      const key = (req.headers['idempotency-key'] as string);
+      const existing = await repo.findCampaignByIdempotencyKey(key);
+      if (existing) return res.json({ campaignId: existing.id, total: existing.total, deduplicated: true });
+    }
+    next(e);
+  }
+});
+```
+
+### src/routes/emails.ts
+
+```ts
+import { Router } from 'express';
+import * as repo from '../db/repo';
+
+export const emailsRouter = Router();
+
+const stripHtml = (html: string) => html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+
+emailsRouter.get('/', async (req, res, next) => {
+  try {
+    const view = req.query.view === 'sent' ? 'sent' : 'scheduled';
+    const rows = await repo.listEmails(view as repo.View, String(req.query.q || ''));
+    res.json({
+      emails: rows.map((r) => ({
+        id: r.id,
+        recipient: r.recipient,
+        subject: r.subject,
+        status: r.status,
+        scheduledAt: r.scheduled_at,
+        sentAt: r.sent_at,
+        previewUrl: r.preview_url,
+        error: r.error,
+        bodyPreview: stripHtml(r.body_html),
+      })),
+    });
+  } catch (e) { next(e); }
+});
+
+emailsRouter.get('/stats', async (_req, res, next) => {
+  try { res.json(await repo.getStats()); } catch (e) { next(e); }
+});
+```
+
+### src/index.ts
+
+```ts
+import express from 'express';
+import cors from 'cors';
+import bcrypt from 'bcryptjs';
+import { config } from './config';
+import { migrate } from './db/schema';
+import { pool, query } from './db/pool';
+import * as repo from './db/repo';
+import { queue, addSendJob, jobIdFor } from './queue/queue';
+import { startWorker } from './queue/worker';
+import { createEtherealAccount } from './services/emailService';
+import { authRouter, publicUser } from './routes/auth';
+import { sendersRouter } from './routes/senders';
+import { campaignsRouter } from './routes/campaigns';
+import { emailsRouter } from './routes/emails';
+import { cookie, requireAuth, AuthRequest } from './middleware/auth';
+
+/** One-time boot reconciliation (NOT cron): makes DB and Redis agree after any restart/crash. */
+async function reconcile(): Promise<void> {
+  await repo.resetStuckSending(10); // crashed mid-send => back to scheduled
+  const rows = await repo.listScheduledForReconcile();
+  for (let i = 0; i < rows.length; i += 50) {
+    const chunk = rows.slice(i, i + 50);
+    await Promise.all(chunk.map(async (r) => {
+      const job = await queue.getJob(jobIdFor(r.id));
+      if (!job) return addSendJob(r.id, r.scheduled_at);          // job missing => re-add
+      const state = await job.getState();
+      if (state === 'failed') { await job.remove(); return addSendJob(r.id, r.scheduled_at); }
+    }));
+  }
+  console.log(`[boot] reconciled ${rows.length} pending email(s)`);
+}
+
+async function ensureSenders(): Promise<void> {
+  if ((await repo.countSenders()) > 0) return;
+  for (let i = 1; i <= config.defaultSenders; i++) {
+    try {
+      const acc = await createEtherealAccount(i === 1 ? 'Oliver Brown' : `Sender ${i}`);
+      await repo.insertSender(acc);
+      console.log(`[boot] provisioned Ethereal sender ${acc.from_address}`);
+    } catch (e) {
+      // Offline fallback so the app still boots; sends will surface as failed.
+      await repo.insertSender({
+        label: `Sender ${i} (offline)`, from_address: `sender${i}@ethereal.local`,
+        smtp_host: 'smtp.ethereal.email', smtp_port: 587, smtp_secure: false,
+        smtp_user: 'offline', smtp_pass: 'offline',
+      });
+    }
+  }
+}
+
+async function ensureDemoUser(): Promise<void> {
+  if (!config.allowPasswordLogin) return;
+  const existing = await repo.getUserByEmail('demo@reachinbox.io');
+  if (!existing) {
+    await query(
+      `INSERT INTO users (email, name, avatar_url, password_hash) VALUES ($1,$2,$3,$4)`,
+      ['demo@reachinbox.io', 'Demo User', null, bcrypt.hashSync(config.demoPassword, 10)],
+    );
+    console.log('[boot] seeded demo@reachinbox.io');
+  }
+}
+
+async function main() {
+  await migrate();
+  await ensureSenders();
+  await ensureDemoUser();
+
+  const app = express();
+  app.use(cors({ origin: config.frontendUrl, credentials: true }));
+  app.use(express.json({ limit: '2mb' }));
+  app.use(cookie);
+
+  app.get('/api/health', (_req, res) => res.json({ ok: true }));
+  app.use('/api/auth', authRouter);
+  app.use('/api/senders', requireAuth, sendersRouter);
+  app.use('/api/campaigns', requireAuth, campaignsRouter);
+  app.use('/api/emails', requireAuth, emailsRouter);
+
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('[http]', err);
+    res.status(err.status || 500).json({ error: err.message || 'internal error' });
+  });
+
+  const worker = startWorker();
+  await reconcile();
+
+  const server = app.listen(config.port, () => console.log(`[api] listening on :${config.port}`));
+
+  const shutdown = async (sig: string) => {
+    console.log(`[shutdown] ${sig}`);
+    server.close();
+    await worker.close();
+    await queue.close();
+    await pool.end();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });
+```
+
+---
+
+## 🎨 Frontend
+
+### frontend/package.json
+
+```json
+{
+  "name": "reachinbox-frontend",
+  "private": true,
+  "scripts": { "dev": "vite", "build": "tsc && vite build", "preview": "vite preview" },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.26.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "autoprefixer": "^10.4.19",
+    "postcss": "^8.4.39",
+    "tailwindcss": "^3.4.6",
+    "typescript": "^5.5.3",
+    "vite": "^5.3.4"
+  }
+}
+```
+
+### frontend/vite.config.ts
+
+```ts
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+// Same-origin /api => cookies just work, no CORS pain.
+export default defineConfig({
+  plugins: [react()],
+  server: { port: 5173, proxy: { '/api': 'http://localhost:4000' } },
+});
+```
+
+### frontend/tailwind.config.js
+
+```js
+/** @type {import('tailwindcss').Config} */
+export default {
+  content: ['./index.html', './src/**/*.{ts,tsx}'],
+  theme: {
+    extend: {
+      colors: {
+        brand: { DEFAULT: '#00A63E', dark: '#008F35', light: '#E3F3E7', lighter: '#F3FAF5' },
+        canvas: '#F4F5F7',
+      },
+    },
+  },
+  plugins: [],
+};
+```
+
+### frontend/postcss.config.js
+
+```js
+export default { plugins: { tailwindcss: {}, autoprefixer: {} } };
+```
+
+### frontend/index.html
+
+```html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ReachInbox</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+```
+
+### frontend/src/index.css
+
+```css
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body { @apply bg-canvas text-gray-900 antialiased; }
+[contenteditable]:empty:before { content: attr(data-placeholder); @apply text-gray-400; }
+[contenteditable] { outline: none; }
+```
+
+### frontend/src/lib/types.ts
+
+```ts
+export interface User { id: string; name: string; email: string; avatarUrl: string | null; }
+export interface Sender { id: string; label: string; fromAddress: string; }
+export type EmailStatus = 'scheduled' | 'sending' | 'sent' | 'failed';
+
+export interface EmailRow {
+  id: string;
+  recipient: string;
+  subject: string;
+  status: EmailStatus;
+  scheduledAt: string;
+  sentAt: string | null;
+  previewUrl: string | null;
+  error: string | null;
+  bodyPreview: string;
+}
+
+export interface Stats { scheduled: number; sent: number; }
+
+export interface SchedulePayload {
+  senderId: string;
+  recipients: string[];
+  subject: string;
+  bodyHtml: string;
+  startAt: string;
+  delaySeconds: number;
+  hourlyLimit: number | null;
+}
+```
+
+### frontend/src/lib/api.ts
+
+```ts
+import { EmailRow, SchedulePayload, Sender, Stats, User } from './types';
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    const err: any = new Error(body.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+export const authApi = {
+  me: () => api<{ user: User }>('/auth/me'),
+  login: (email: string, password: string) => api<{ user: User }>('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
+  logout: () => api<{ ok: true }>('/auth/logout', { method: 'POST' }),
+};
+
+export const sendersApi = { list: () => api<{ senders: Sender[] }>('/senders') };
+
+export const emailsApi = {
+  list: (view: 'scheduled' | 'sent', q: string) =>
+    api<{ emails: EmailRow[] }>(`/emails?view=${view}&q=${encodeURIComponent(q)}`),
+  stats: () => api<Stats>('/emails/stats'),
+};
+
+export const campaignsApi = {
+  schedule: (payload: SchedulePayload, idempotencyKey: string) =>
+    api<{ campaignId: string; total: number }>('/campaigns', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(payload),
+    }),
+};
+```
+
+### frontend/src/lib/format.ts
+
+```ts
+export function formatWhen(iso: string): string {
+  const d = new Date(iso);
+  const day = d.toLocaleDateString('en-US', { weekday: 'short' });
+  const time = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true });
+  return `${day} ${time}`;
+}
+
+export function toLocalInputValue(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+```
+
+### frontend/src/lib/csv.ts
+
+```ts
+const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+
+/** Parses any csv/txt blob and returns de-duplicated emails. */
+export async function parseLeadFile(file: File): Promise<string[]> {
+  const text = await file.text();
+  const found = text.match(EMAIL_RE) ?? [];
+  return Array.from(new Set(found.map((e) => e.toLowerCase())));
+}
+```
+
+### frontend/src/context/ToastContext.tsx
+
+```tsx
+import { createContext, useCallback, useContext, useState, ReactNode } from 'react';
+
+interface Toast { id: number; message: string; kind: 'success' | 'error'; }
+const ToastCtx = createContext<(message: string, kind?: 'success' | 'error') => void>(() => {});
+export const useToast = () => useContext(ToastCtx);
+
+export function ToastProvider({ children }: { children: ReactNode }) {
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const push = useCallback((message: string, kind: 'success' | 'error' = 'success') => {
+    const id = Date.now() + Math.random();
+    setToasts((t) => [...t, { id, message, kind }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
+  }, []);
+
+  return (
+    <ToastCtx.Provider value={push}>
+      {children}
+      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2">
+        {toasts.map((t) => (
+          <div key={t.id}
+            className={`rounded-lg px-4 py-2.5 text-sm text-white shadow-lg ${t.kind === 'error' ? 'bg-red-600' : 'bg-brand'}`}>
+            {t.message}
+          </div>
+        ))}
+      </div>
+    </ToastCtx.Provider>
+  );
+}
+```
+
+### frontend/src/context/AuthContext.tsx
+
+```tsx
+import { createContext, useContext, useEffect, useState, ReactNode, useCallback } from 'react';
+import { User } from '../lib/types';
+import { authApi } from '../lib/api';
+
+interface AuthState { user: User | null; loading: boolean; refresh: () => Promise<void>; signOut: () => Promise<void>; }
+const AuthCtx = createContext<AuthState>({ user: null, loading: true, refresh: async () => {}, signOut: async () => {} });
+export const useAuth = () => useContext(AuthCtx);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const refresh = useCallback(async () => {
+    try {
+      const { user } = await authApi.me();
+      setUser(user);
+    } catch {
+      setUser(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { refresh(); }, [refresh]);
+
+  const signOut = useCallback(async () => {
+    await authApi.logout().catch(() => {});
+    setUser(null);
+  }, []);
+
+  return <AuthCtx.Provider value={{ user, loading, refresh, signOut }}>{children}</AuthCtx.Provider>;
+}
+```
+
+### frontend/src/components/ui.tsx  (Button, Input, Spinner, EmptyState, Badge)
+
+```tsx
+import { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from 'react';
+import { EmailStatus } from '../lib/types';
+
+export function Spinner({ className = 'h-4 w-4' }: { className?: string }) {
+  return (
+    <svg className={`animate-spin ${className}`} viewBox="0 0 24 24" fill="none">
+      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+      <path className="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+    </svg>
+  );
+}
+
+interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: 'primary' | 'outline' | 'google';
+  loading?: boolean;
+}
+export function Button({ variant = 'primary', loading, className = '', children, disabled, ...rest }: ButtonProps) {
+  const base = 'inline-flex items-center justify-center gap-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-60';
+  const styles = {
+    primary: 'bg-brand hover:bg-brand-dark text-white py-2.5 px-4',
+    outline: 'border border-brand text-brand hover:bg-brand-lighter py-1.5 px-4 rounded-full text-xs font-semibold',
+    google: 'w-full bg-brand-light hover:bg-[#d3ecdb] text-gray-800 py-3 rounded-lg',
+  }[variant];
+  return (
+    <button className={`${base} ${styles} ${className}`} disabled={disabled || loading} {...rest}>
+      {loading && <Spinner />}
+      {children}
+    </button>
+  );
+}
+
+export function Input(props: InputHTMLAttributes<HTMLInputElement>) {
+  const { className = '', ...rest } = props;
+  return <input className={`w-full rounded-lg bg-gray-100 px-4 py-3 text-sm outline-none focus:ring-2 focus:ring-brand/40 ${className}`} {...rest} />;
+}
+
+export function StatusBadge({ status }: { status: EmailStatus }) {
+  const map: Record<EmailStatus, string> = {
+    scheduled: 'bg-gray-100 text-gray-600',
+    sending: 'bg-blue-100 text-blue-700',
+    sent: 'bg-brand-light text-brand-dark',
+    failed: 'bg-red-100 text-red-700',
+  };
+  return <span className={`rounded px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${map[status]}`}>{status}</span>;
+}
+
+export function TimeBadge({ iso }: { iso: string }) {
+  const d = new Date(iso);
+  const day = d.toLocaleDateString('en-US', { weekday: 'short' });
+  const time = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1 rounded bg-orange-100 px-2 py-0.5 text-[11px] font-semibold text-orange-600">
+      <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /></svg>
+      {day} {time}
+    </span>
+  );
+}
+
+export function EmptyState({ title, subtitle }: { title: string; subtitle: string }) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-2 py-24 text-center">
+      <svg className="h-10 w-10 text-gray-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+        <path d="M3 8l9 6 9-6M4 6h16a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1V7a1 1 0 011-1z" />
+      </svg>
+      <p className="text-sm font-semibold text-gray-700">{title}</p>
+      <p className="text-xs text-gray-400">{subtitle}</p>
+    </div>
+  );
+}
+
+export function FullScreenLoader() {
+  return (
+    <div className="flex h-screen items-center justify-center text-brand"><Spinner className="h-8 w-8" /></div>
+  );
+}
+
+export function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex items-start gap-6">
+      <span className="w-28 shrink-0 pt-2.5 text-xs font-medium text-gray-600">{label}</span>
+      <div className="min-w-0 flex-1">{children}</div>
+    </div>
+  );
+}
+```
+
+### frontend/src/components/emails/EmailTable.tsx
+
+```tsx
+import { EmailRow } from '../../lib/types';
+import { EmptyState, Spinner, StatusBadge, TimeBadge } from '../ui';
+
+interface Props {
+  view: 'scheduled' | 'sent';
+  emails: EmailRow[];
+  loading: boolean;
+}
+
+export function EmailTable({ view, emails, loading }: Props) {
+  if (loading) {
+    return (
+      <div className="flex justify-center py-24 text-brand"><Spinner className="h-6 w-6" /></div>
+    );
+  }
+  if (emails.length === 0) {
+    return view === 'scheduled'
+      ? <EmptyState title="No scheduled emails" subtitle="Hit Compose to schedule your first campaign." />
+      : <EmptyState title="No sent emails yet" subtitle="Emails appear here once the worker delivers them." />;
+  }
+
+  return (
+    <ul className="divide-y divide-gray-200">
+      {emails.map((e) => (
+        <li key={e.id} className="flex items-center gap-4 px-6 py-4 hover:bg-white">
+          <span className="w-44 shrink-0 truncate text-sm text-gray-700">To: <span className="font-medium">{e.recipient}</span></span>
+          <TimeBadge iso={view === 'sent' ? (e.sentAt ?? e.scheduledAt) : e.scheduledAt} />
+          <span className="shrink-0 truncate text-sm font-semibold text-gray-900">{e.subject}</span>
+          <span className="min-w-0 flex-1 truncate text-sm text-gray-400">- {e.bodyPreview}</span>
+          {view === 'sent' && e.previewUrl && (
+            <a href={e.previewUrl} target="_blank" rel="noreferrer" className="shrink-0 text-xs font-semibold text-brand hover:underline">
+              Ethereal preview
+            </a>
+          )}
+          {e.status === 'failed' && <span className="max-w-[160px] truncate text-xs text-red-600" title={e.error || ''}>{e.error}</span>}
+          <StatusBadge status={e.status} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+### frontend/src/components/compose/RichTextEditor.tsx
+
+```tsx
+import { useRef } from 'react';
+
+interface Props { value: string; onChange: (html: string) => void; }
+
+/** Lightweight toolbar editor (B/I/U/lists/align/quote) matching the Figma toolbar. */
+export function RichTextEditor({ value, onChange }: Props) {
+  const ref = useRef<HTMLDivElement>(null);
+  const exec = (cmd: string, arg?: string) => {
+    ref.current?.focus();
+    document.execCommand(cmd, false, arg);
+    onChange(ref.current?.innerHTML ?? '');
+  };
+
+  const TB = ({ onClick, children, title }: any) => (
+    <button type="button" title={title} onMouseDown={(e) => e.preventDefault()} onClick={onClick}
+      className="rounded px-2 py-1 text-xs text-gray-600 hover:bg-gray-100">{children}</button>
+  );
+
+  return (
+    <div className="rounded-lg bg-gray-100 p-3">
+      <div className="flex flex-wrap items-center gap-1 rounded-lg bg-white px-2 py-1.5 shadow-sm">
+        <TB title="Undo" onClick={() => exec('undo')}>↺</TB>
+        <TB title="Redo" onClick={() => exec('redo')}>↻</TB>
+        <span className="mx-1 h-4 w-px bg-gray-200" />
+        <TB title="Bold" onClick={() => exec('bold')}><b>B</b></TB>
+        <TB title="Italic" onClick={() => exec('italic')}><i>I</i></TB>
+        <TB title="Underline" onClick={() => exec('underline')}><u>U</u></TB>
+        <span className="mx-1 h-4 w-px bg-gray-200" />
+        <TB title="Align left" onClick={() => exec('justifyLeft')}>⇤</TB>
+        <TB title="Align center" onClick={() => exec('justifyCenter')}>⇔</TB>
+        <TB title="Ordered list" onClick={() => exec('insertOrderedList')}>1.</TB>
+        <TB title="Bullet list" onClick={() => exec('insertUnorderedList')}>•</TB>
+        <TB title="Quote" onClick={() => exec('formatBlock', 'blockquote')}>❝</TB>
+        <TB title="Clear formatting" onClick={() => exec('removeFormat')}>⌫</TB>
+      </div>
+      <div
+        ref={ref}
+        contentEditable
+        data-placeholder="Type your reply…"
+        className="min-h-[260px] px-2 py-3 text-sm"
+        onInput={() => onChange(ref.current?.innerHTML ?? '')}
+        dangerouslySetInnerHTML={{ __html: value }}
+      />
+    </div>
+  );
+}
+```
+
+### frontend/src/pages/LoginPage.tsx
+
+```tsx
+import { FormEvent, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Button, Input } from '../components/ui';
+import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
+import { authApi } from '../lib/api';
+
+export function LoginPage() {
+  const { refresh } = useAuth();
+  const toast = useToast();
+  const navigate = useNavigate();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const onPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await authApi.login(email, password);
+      await refresh();
+      navigate('/');
+    } catch (err: any) {
+      toast(err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex min-h-screen items-center justify-center">
+      <div className="w-[420px] rounded-2xl border border-gray-200 bg-white/40 p-10">
+        <h1 className="mb-8 text-center text-4xl font-extrabold">Login</h1>
+
+        <Button variant="google" onClick={() => { window.location.href = '/api/auth/google'; }}>
+          <svg className="h-4 w-4" viewBox="0 0 48 48">
+            <path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.7 2.4 30.2 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.2C12.4 13.5 17.7 9.5 24 9.5z" />
+            <path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.9 7.2l7.6 5.9c4.5-4.1 7.1-10.2 7.1-17.6z" />
+            <path fill="#FBBC05" d="M10.5 28.6c-.5-1.5-.8-3-.8-4.6s.3-3.1.8-4.6l-7.9-6.2C.9 16.5 0 20.1 0 24s.9 7.5 2.6 10.8l7.9-6.2z" />
+            <path fill="#34A853" d="M24 48c6.2 0 11.4-2 15.2-5.5l-7.6-5.9c-2.1 1.4-4.7 2.2-7.6 2.2-6.3 0-11.6-4-13.5-9.6l-7.9 6.2C6.5 42.6 14.6 48 24 48z" />
+          </svg>
+          Login with Google
+        </Button>
+
+        <div className="my-6 flex items-center gap-3 text-[11px] text-gray-400">
+          <span className="h-px flex-1 bg-gray-200" /> or sign up through email <span className="h-px flex-1 bg-gray-200" />
+        </div>
+
+        <form onSubmit={onPassword} className="space-y-4">
+          <Input placeholder="Email ID" value={email} onChange={(e) => setEmail(e.target.value)} />
+          <Input placeholder="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <Button type="submit" loading={busy} className="w-full">Login</Button>
+        </form>
+      </div>
+    </div>
+  );
+}
+```
+
+### frontend/src/pages/DashboardPage.tsx
+
+```tsx
+import { useCallback, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { EmailTable } from '../components/emails/EmailTable';
+import { useAuth } from '../context/AuthContext';
+import { emailsApi } from '../lib/api';
+import { EmailRow, Stats } from '../lib/types';
+
+export function DashboardPage() {
+  const { user, signOut } = useAuth();
+  const navigate = useNavigate();
+  const [view, setView] = useState<'scheduled' | 'sent'>('scheduled');
+  const [search, setSearch] = useState('');
+  const [emails, setEmails] = useState<EmailRow[]>([]);
+  const [stats, setStats] = useState<Stats>({ scheduled: 0, sent: 0 });
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    try {
+      const [list, s] = await Promise.all([emailsApi.list(view, search), emailsApi.stats()]);
+      setEmails(list.emails);
+      setStats(s);
+    } finally {
+      setLoading(false);
+    }
+  }, [view, search]);
+
+  useEffect(() => { setLoading(true); load(); }, [load]);
+  useEffect(() => { const t = setInterval(load, 8000); return () => clearInterval(t); }, [load]); // poll, not cron
+
+  return (
+    <div className="flex h-screen">
+      {/* Sidebar */}
+      <aside className="flex w-64 shrink-0 flex-col gap-4 border-r border-gray-200 bg-white p-4">
+        <span className="px-1 text-2xl font-black tracking-tighter">RIB</span>
+
+        <div className="flex items-center gap-2 rounded-lg bg-gray-100 p-3">
+          {user?.avatarUrl
+            ? <img src={user.avatarUrl} alt="" className="h-8 w-8 rounded-full" />
+            : <span className="flex h-8 w-8 items-center justify-center rounded-full bg-brand text-xs font-bold text-white">{(user?.name || '?')[0]}</span>}
+          <div className="min-w-0">
+            <p className="truncate text-xs font-semibold">{user?.name}</p>
+            <p className="truncate text-[10px] text-gray-400">{user?.email}</p>
+          </div>
+        </div>
+
+        <button onClick={() => navigate('/compose')}
+          className="rounded-full border border-brand py-2 text-sm font-medium text-brand hover:bg-brand-lighter">
+          Compose
+        </button>
+
+        <div>
+          <p className="px-1 pb-2 text-[10px] font-semibold uppercase tracking-wider text-gray-400">Core</p>
+          <NavButton active={view === 'scheduled'} label="Scheduled" count={stats.scheduled}
+            icon={<svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /></svg>}
+            onClick={() => setView('scheduled')} />
+          <NavButton active={view === 'sent'} label="Sent" count={stats.sent}
+            icon={<svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" /></svg>}
+            onClick={() => setView('sent')} />
+        </div>
+      </aside>
+
+      {/* Main */}
+      <main className="flex min-w-0 flex-1 flex-col">
+        <header className="flex items-center gap-3 p-4">
+          <div className="relative w-[560px] max-w-full">
+            <svg className="absolute left-3 top-2.5 h-4 w-4 text-gray-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4-4" /></svg>
+            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search"
+              className="w-full rounded-lg bg-gray-100 py-2 pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-brand/40" />
+          </div>
+          <button onClick={load} title="Refresh" className="rounded p-1.5 text-gray-500 hover:bg-gray-100">
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12a9 9 0 11-2.6-6.4M21 3v6h-6" /></svg>
+          </button>
+          <div className="ml-auto flex items-center gap-3">
+            {user?.avatarUrl && <img src={user.avatarUrl} alt="" className="h-8 w-8 rounded-full" />}
+            <div className="text-right">
+              <p className="text-xs font-semibold leading-tight">{user?.name}</p>
+              <p className="text-[10px] leading-tight text-gray-400">{user?.email}</p>
+            </div>
+            <button onClick={signOut} className="text-xs font-semibold text-gray-500 hover:text-red-600">Logout</button>
+          </div>
+        </header>
+
+        <div className="flex-1 overflow-y-auto border-t border-gray-200 bg-white/50">
+          <EmailTable view={view} emails={emails} loading={loading} />
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function NavButton({ active, label, count, icon, onClick }: { active: boolean; label: string; count: number; icon: any; onClick: () => void }) {
+  return (
+    <button onClick={onClick}
+      className={`mb-1 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm ${active ? 'bg-brand-light font-semibold text-gray-900' : 'text-gray-600 hover:bg-gray-100'}`}>
+      {icon}
+      <span className="flex-1 text-left">{label}</span>
+      <span className="text-xs text-gray-400">{count}</span>
+    </button>
+  );
+}
+```
+
+### frontend/src/pages/ComposePage.tsx
+
+```tsx
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { RichTextEditor } from '../components/compose/RichTextEditor';
+import { Button, Field, Input } from '../components/ui';
+import { useToast } from '../context/ToastContext';
+import { campaignsApi, sendersApi } from '../lib/api';
+import { parseLeadFile } from '../lib/csv';
+import { toLocalInputValue } from '../lib/format';
+import { Sender } from '../lib/types';
+
+export function ComposePage() {
+  const navigate = useNavigate();
+  const toast = useToast();
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const [senders, setSenders] = useState<Sender[]>([]);
+  const [senderId, setSenderId] = useState('');
+  const [recipients, setRecipients] = useState<string[]>([]);
+  const [manual, setManual] = useState('');
+  const [subject, setSubject] = useState('');
+  const [body, setBody] = useState('');
+  const [startAt, setStartAt] = useState(toLocalInputValue(new Date(Date.now() + 60_000)));
+  const [delaySeconds, setDelaySeconds] = useState(2);
+  const [hourlyLimit, setHourlyLimit] = useState(100);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    sendersApi.list().then(({ senders }) => { setSenders(senders); setSenderId(senders[0]?.id ?? ''); });
+  }, []);
+
+  const onFile = async (f: File | undefined) => {
+    if (!f) return;
+    try {
+      const emails = await parseLeadFile(f);
+      if (!emails.length) return toast('No email addresses found in file', 'error');
+      setRecipients((prev) => Array.from(new Set([...prev, ...emails])));
+      toast(`${emails.length} email address(es) detected`);
+    } catch { toast('Could not parse file', 'error'); }
+  };
+
+  const addManual = () => {
+    const v = manual.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v)) return toast('Invalid email', 'error');
+    setRecipients((p) => (p.includes(v) ? p : [...p, v]));
+    setManual('');
+  };
+
+  const submit = async () => {
+    if (!senderId) return toast('No sender accounts available', 'error');
+    if (!recipients.length) return toast('Add at least one recipient (upload a list)', 'error');
+    if (!subject.trim()) return toast('Subject is required', 'error');
+    setBusy(true);
+    try {
+      const key = crypto.randomUUID();
+      const res = await campaignsApi.schedule({
+        senderId, recipients, subject: subject.trim(), bodyHtml: body || '<p>(no content)</p>',
+        startAt: new Date(startAt).toISOString(), delaySeconds, hourlyLimit: hourlyLimit || null,
+      }, key);
+      toast(`Scheduled ${res.total} email(s)`);
+      navigate('/');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally { setBusy(false); }
+  };
+
+  const visible = useMemo(() => recipients.slice(0, 3), [recipients]);
+
+  return (
+    <div className="min-h-screen">
+      <header className="flex items-center gap-3 p-4">
+        <button onClick={() => navigate(-1)} className="text-gray-600 hover:text-gray-900">←</button>
+        <h1 className="text-lg font-semibold">Compose New Email</h1>
+        <div className="ml-auto">
+          <Button variant="outline" loading={busy} onClick={submit}>Send Later</Button>
+        </div>
+      </header>
+
+      <div className="mx-auto max-w-4xl space-y-6 px-6 pb-16 pt-4">
+        <Field label="From">
+          <select value={senderId} onChange={(e) => setSenderId(e.target.value)}
+            className="rounded-lg bg-gray-100 px-3 py-2.5 text-xs font-medium outline-none">
+            {senders.map((s) => <option key={s.id} value={s.id}>{s.label} — {s.fromAddress}</option>)}
+          </select>
+        </Field>
+
+        <Field label="To">
+          <div className="flex flex-wrap items-center gap-2 border-b border-gray-200 pb-3">
+            {visible.map((r) => (
+              <span key={r} className="flex items-center gap-1 rounded-full border border-brand bg-brand-lighter px-2.5 py-1 text-[11px] text-gray-700">
+                {r}
+                <button onClick={() => setRecipients((p) => p.filter((x) => x !== r))} className="text-gray-400 hover:text-red-600">×</button>
+              </span>
+            ))}
+            {recipients.length > 3 && <span className="rounded-full border border-brand px-2 py-1 text-[11px] font-semibold text-brand-dark">+{recipients.length - 3}</span>}
+            <input value={manual} onChange={(e) => setManual(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), addManual())}
+              placeholder="add email…" className="min-w-[120px] bg-transparent text-xs outline-none" />
+            <span className="ml-auto text-[11px] text-gray-400">{recipients.length} detected</span>
+            <button onClick={() => fileRef.current?.click()} className="flex items-center gap-1 text-xs font-semibold text-brand hover:underline">
+              <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 16V4m0 0l-4 4m4-4l4 4M4 20h16" /></svg>
+              Upload List
+            </button>
+            <input ref={fileRef} type="file" accept=".csv,.txt,text/csv,text/plain" className="hidden"
+              onChange={(e) => { onFile(e.target.files?.[0]); e.currentTarget.value = ''; }} />
+          </div>
+        </Field>
+
+        <Field label="Subject">
+          <input value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Subject"
+            className="w-full border-b border-gray-200 bg-transparent pb-2 text-sm outline-none focus:border-brand" />
+        </Field>
+
+        <div className="flex flex-wrap items-center gap-6 pl-34">
+          <label className="flex items-center gap-2 text-xs text-gray-600">
+            Delay between 2 emails
+            <input type="number" min={0} value={delaySeconds} onChange={(e) => setDelaySeconds(Number(e.target.value))}
+              className="w-20 rounded border border-gray-200 px-2 py-1.5 text-xs outline-none" /> s
+          </label>
+          <label className="flex items-center gap-2 text-xs text-gray-600">
+            Hourly Limit
+            <input type="number" min={1} value={hourlyLimit} onChange={(e) => setHourlyLimit(Number(e.target.value))}
+              className="w-20 rounded border border-gray-200 px-2 py-1.5 text-xs outline-none" />
+          </label>
+          <label className="flex items-center gap-2 text-xs text-gray-600">
+            Start at
+            <input type="datetime-local" value={startAt} onChange={(e) => setStartAt(e.target.value)}
+              className="rounded border border-gray-200 px-2 py-1.5 text-xs outline-none" />
+          </label>
+        </div>
+
+        <RichTextEditor value={body} onChange={setBody} />
+      </div>
+    </div>
+  );
+}
+```
+
+### frontend/src/App.tsx / main.tsx
+
+```tsx
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { FullScreenLoader } from './components/ui';
+import { useAuth } from './context/AuthContext';
+import { ComposePage } from './pages/ComposePage';
+import { DashboardPage } from './pages/DashboardPage';
+import { LoginPage } from './pages/LoginPage';
+import { ReactNode } from 'react';
+
+function Protected({ children }: { children: ReactNode }) {
+  const { user, loading } = useAuth();
+  if (loading) return <FullScreenLoader />;
+  if (!user) return <Navigate to="/login" replace />;
+  return <>{children}</>;
+}
+
+function PublicOnly({ children }: { children: ReactNode }) {
+  const { user, loading } = useAuth();
+  if (loading) return <FullScreenLoader />;
+  if (user) return <Navigate to="/" replace />;
+  return <>{children}</>;
+}
+
+export default function App() {
+  return (
+    <BrowserRouter>
+      <Routes>
+        <Route path="/login" element={<PublicOnly><LoginPage /></PublicOnly>} />
+        <Route path="/compose" element={<Protected><ComposePage /></Protected>} />
+        <Route path="/" element={<Protected><DashboardPage /></Protected>} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </BrowserRouter>
+  );
+}
+```
+
+```tsx
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+import { AuthProvider } from './context/AuthContext';
+import { ToastProvider } from './context/ToastContext';
+import './index.css';
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <ToastProvider>
+      <AuthProvider>
+        <App />
+      </AuthProvider>
+    </ToastProvider>
+  </React.StrictMode>,
+);
+```
+
+---
+
+## 📖 README.md
+
+```markdown
+# ReachInbox Email Scheduler
+
+Production-grade slice of ReachInbox: API-driven email scheduling on **BullMQ + Redis**,
+relational persistence on **Postgres**, fake SMTP via **Ethereal**, and a React dashboard
+with real Google OAuth. **Zero cron jobs anywhere.**
+
+## Run it
+
+```bash
+docker compose up -d                     # redis (AOF) + postgres
+cd backend  && cp .env.example .env && npm i && npm run dev
+cd frontend && npm i && npm run dev      # http://localhost:5173 (proxies /api -> :4000)
+```
+
+Google OAuth: create an OAuth client (Web) with redirect URI
+`http://localhost:4000/api/auth/google/callback`, put credentials in `backend/.env`.
+Password fallback (Figma form): `demo@reachinbox.io` / `demo1234`
+(gated by `ALLOW_PASSWORD_LOGIN`).
+
+## Architecture
+
+```
+ Express API ──▶ Postgres (campaigns, emails = source of truth)
+      │                ▲
+      └─ addBulk ──▶ BullMQ delayed jobs (Redis, deterministic jobId `email-{id}`)
+                           │
+                     Worker pool (concurrency=N)
+                           │  1) DB optimistic claim (scheduled→sending)   => idempotency
+                           │  2) Redis Lua hourly counters (sender+campaign)
+                           │  3) nodemailer → Ethereal SMTP
+                           └─▶ DB status sent/failed (+ preview URL)
+```
+
+## Scheduling & persistence (no cron)
+
+* Scheduling = DB row (`emails.scheduled_at`) **plus** a BullMQ *delayed* job with
+  `jobId = email-{id}`. BullMQ stores jobs in Redis (AOF enabled), so delayed jobs
+  survive process restarts and fire at the right time.
+* Deterministic jobIds make enqueue **idempotent**: re-adding the same job is a no-op.
+* **Boot reconciliation (one-shot, not cron):** on startup we (a) reset rows stuck in
+  `sending` for >10 min (worker crashed mid-send) back to `scheduled`, and (b) for every
+  `scheduled` row verify the BullMQ job exists (re-add if Redis was flushed). The DB is
+  always the source of truth; Redis is the wake-up mechanism.
+* **No duplicates / no double-send:** even if two workers pick the same job, only one can
+  win the DB claim `UPDATE … WHERE status='scheduled'`. The loser returns immediately.
+  The schedule API also honors an `Idempotency-Key` header (unique column on campaigns).
+
+## Concurrency, delays & rate limits (all env-configurable)
+
+| Knob | Env | Default | Mechanism |
+|---|---|---|---|
+| Worker concurrency | `WORKER_CONCURRENCY` | 5 | BullMQ `concurrency` (safe: DB claim serializes ownership) |
+| Min delay between sends | `MIN_SEND_DELAY_MS` | **2000 ms** | Queue `limiter {max:1,duration}` — coordinated in Redis, holds across *all* worker instances |
+| Per-sender hourly cap | `MAX_EMAILS_PER_HOUR_PER_SENDER` | 200 | Redis Lua INCR counters keyed `rl:h:sender:{id}:{hourWindow}` |
+| Per-campaign hourly cap | UI “Hourly Limit” (fallback `DEFAULT_CAMPAIGN_HOURLY_LIMIT`) | 100 | Lua counter `rl:h:campaign:{id}:{hourWindow}` |
+
+**How the hourly limit is enforced:** the worker runs one atomic Lua script that checks
+*both* counters and increments only if both allow — safe with any number of workers or
+API instances (no in-memory counts). When exhausted we **never drop the job**: the row is
+rescheduled to `nextWindowStart + (seq % 1800) * MIN_SEND_DELAY_MS` and the job is put to
+sleep with `job.moveToDelayed(...) + DelayedError`. The `seq`-based jitter preserves
+in-campaign order inside the next window (best-effort ordering trade-off; fixed
+clock-hour windows are used instead of sliding windows for simplicity and cheap Redis
+state — counters expire after 2h).
+
+**Behavior under load (1000+ emails at once):** recipients are staggered at schedule time
+by the user’s “delay between emails”; anything that still collides is serialized by the
+global 2 s limiter (≈1800 sends/h max throughput), and whatever exceeds the hourly cap
+spills into subsequent hour windows automatically — the dashboard shows the new
+`scheduled_at` live. Nothing is lost, duplicated, or failed due to throttling.
+
+**Failures:** transient SMTP errors retry with exponential backoff (`MAX_ATTEMPTS=5`);
+the `failed` listener releases the DB claim between attempts and marks `failed` only on
+the final attempt. Ethereal preview URLs are stored and linked in the Sent table.
+
+## Trade-offs / production notes
+
+* Fixed hour windows vs sliding: simpler, O(1) Redis state; burst at window edges is
+  bounded by the global limiter anyway.
+* Ordering across campaigns in the same window is FIFO-ish, not strictly guaranteed.
+* For real providers you’d swap `emailService` transports (SES/Postmark) and tighten
+  per-tenant contracts; HTML sanitization (`sanitize-html`) should be added before prod.
+```
+
+**Highlights of how each hard constraint is met:** no cron libraries/OS cron (only BullMQ delayed jobs + a one‑shot boot reconciliation) • restart‑safe (Redis AOF + DB truth + reconciliation) • idempotent (deterministic jobIds + DB optimistic claims + Idempotency‑Key) • multi‑instance‑safe rate limiting (atomic Redis Lua counters) • configurable concurrency/delay/hourly limits via env.
